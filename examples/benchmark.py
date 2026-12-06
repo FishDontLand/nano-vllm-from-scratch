@@ -53,8 +53,8 @@ def aggregate_stats(stat_lst: list[dict]):
         output['throughput'] = np.mean([stat['output_tokens'] / stat['end_time'] for stat in stat_lst])
     if 'decode_tokens' in stat_lst[0] and 'end_time' in stat_lst[0]:
         output['decode_throughput'] = np.mean([stat['decode_tokens'] / (stat['end_time'] - stat['ttft']) for stat in stat_lst])
-    if 'allocated_memory' in stat_lst[0]:
-        output['allocated_memory'] = np.mean([stat['allocated_memory'] for stat in stat_lst])
+    if 'allocate_memory' in stat_lst[0]:
+        output['allocate_memory'] = np.mean([stat['allocate_memory'] for stat in stat_lst]) / (2 ** 20)
 
     return output
 
