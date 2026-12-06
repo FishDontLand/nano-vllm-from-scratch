@@ -93,7 +93,7 @@ def test_generate_greedy_with_qwen(
     )
     original_input = input_ids.clone()
 
-    actual, _ = generate_greedy(
+    actual, _, _ = generate_greedy(
         model=tiny_qwen,
         input_ids=input_ids,
         max_new_tokens=max_new_tokens,
@@ -132,7 +132,7 @@ def test_generate_greedy_rejects_length_overflow(tiny_qwen, use_cache):
 def test_generate_greedy_single_row_batch(tiny_qwen, use_cache):
     input_ids = torch.tensor([[1, 3]], device="cuda", dtype=torch.long)
 
-    actual, _ = generate_greedy(
+    actual, _, _ = generate_greedy(
         model=tiny_qwen,
         input_ids=input_ids,
         max_new_tokens=5,
@@ -202,7 +202,7 @@ def test_generate_greedy_varlen(
         input_ids = torch.tensor(
             [prompt], device=tiny_qwen.lm_head.weight.device, dtype=torch.long
         )
-        reference, _ = generate_greedy(
+        reference, _, _ = generate_greedy(
             model=tiny_qwen,
             input_ids=input_ids,
             max_new_tokens=max_new_tokens,
@@ -212,7 +212,7 @@ def test_generate_greedy_varlen(
         )
         expected.append(reference[0])
 
-    actual = generate_greedy_varlen(
+    actual, _ = generate_greedy_varlen(
         model=tiny_qwen,
         prompts=prompts,
         max_new_tokens=max_new_tokens,
@@ -238,7 +238,7 @@ def test_generate_greedy_varlen_stops_at_capacity(tiny_qwen):
     # available token budget and the same tiny_qwen fixture.
     expected = [[5, 7, 0, 5, 7, 0], [5, 7, 0, 5, 7]]
 
-    actual = generate_greedy_varlen(
+    actual, _ = generate_greedy_varlen(
         model=tiny_qwen,
         prompts=prompts,
         max_new_tokens=6,

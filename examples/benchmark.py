@@ -3,22 +3,24 @@ import torch.nn as nn
 import numpy as np
 from model import batching
 import timeit
-import generation
 import argparse
 
 from transformers import AutoTokenizer
-from utils import loader
+from utils.loader import build_model_from_config, load_weights
 from pathlib import Path
+from generation import generate_greedy_varlen, generate_greedy
+
+from engine.llm_engine import LLMEngine
 
 DEVICE = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
 
-def load_test_config(path: str, batch_choice: list[list[int]]) -> tuple[nn.Module, AutoTokenizer, list[list[list[int]]]]:
-    np.random.seed(23123)
+def load_test_config(path: str, batch_choice: list[list[int]], seed:int=23123) -> tuple[nn.Module, AutoTokenizer, list[list[list[int]]]]:
+    np.random.seed(seed)
 
     path = Path(path)
     config_path = path / 'config.json'
-    model = loader.build_model_from_config(config_path)
-    loader.load_weights(model, path)
+    model = build_model_from_config(config_path)
+    load_weights(model, path)
     model.to(DEVICE)
     model.eval()
 
@@ -40,129 +42,154 @@ def load_test_config(path: str, batch_choice: list[list[int]]) -> tuple[nn.Modul
         token_ids.append(prompts)
 
     return model, tokenizer, token_ids
-    
 
-def benchmark(model: nn.Module, tokenizer: AutoTokenizer, 
-              batch_prompts: list[list[list[int]]], return_last_embedding: bool=False, method_types: list[str]=['batch', 'pack', 'oneByOne']):
+def aggregate_stats(stat_lst: list[dict]):
+    output = dict()
+    if 'ttft' in stat_lst[0]:
+        output['ttft'] = np.mean([stat['ttft'] for stat in stat_lst])
+    if 'end_time' in stat_lst[0]:
+        output['end_time'] = np.mean([stat['end_time'] for stat in stat_lst])
+    if 'output_tokens' in stat_lst[0] and 'end_time' in stat_lst[0]:
+        output['throughput'] = np.mean([stat['output_tokens'] / stat['end_time'] for stat in stat_lst])
+    if 'decode_tokens' in stat_lst[0] and 'end_time' in stat_lst[0]:
+        output['decode_throughput'] = np.mean([stat['decode_tokens'] / (stat['end_time'] - stat['ttft']) for stat in stat_lst])
+    if 'allocated_memory' in stat_lst[0]:
+        output['allocated_memory'] = np.mean([stat['allocated_memory'] for stat in stat_lst])
 
-    warmup_steps = 5
-    eval_steps = 10
+    return output
 
-    benchmark_stat = {
-        m : {
-            'prefill': dict(),
-            'throughput': dict(),
-            'ttft': dict(),
-        } for m in method_types
-    }
+def benchmark(model: nn.Module, tokenizer: AutoTokenizer, batch_prompts: list[list[list[int]]], max_new_tokens:int, method: str, warmup_steps: int=5, eval_steps: int=10, max_seq_len: int=1024):
+    benchmark_stat_lst = []
 
-    last_embedding_cache = {
-        m : [None for _ in batch_prompts] for m in method_types
-    }
+    for batch_id, prompts in enumerate(batch_prompts):
+        if method == 'batch':
+            model.eval()
+            for _ in range(warmup_steps):
+                generate_greedy(
+                    model=model,
+                    input_ids=prompts,
+                    max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id,
+                    max_seq_len=max_seq_len,
+                    use_cache=False
+                )
+            engine = None
 
-    warm_up_done = False
-    with torch.inference_mode():
-        for method in method_types:
-            for prompt_id, prompts in enumerate(batch_prompts):
-                num_tokens = sum([len(p) for p in prompts])
-                if method == 'batch':
-                    prompts, prompt_len = batching.batch_prompts(prompts, device=DEVICE)
-                elif method == "pack":
-                    prompts, positions, cum_len, longest_prompt_len = batching.pack_prompts(prompts, device=DEVICE)
-                elif method != "oneByOne":
-                    raise ValueError(f"Unrecognized method: {method}")
+            
+            profile_stat_lst = []
+            
+            for _ in range(eval_steps):
+                output, _, profile_stat = generate_greedy(
+                    model=model,
+                    input_ids=prompts,
+                    max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id,
+                    max_seq_len=max_seq_len,
+                    use_cache=False,
+                    profile=True,
+                )
+                profile_stat_lst.append(profile_stat)
+            
+            benchmark_stat_lst.append(aggregate_stats(profile_stat_lst))
 
-                if not warm_up_done and method != 'oneByOne':
-                    for _ in range(warmup_steps):
-                        if method == "batch":
-                            model(prompts)
-                        else:
-                            model(prompts, positions, cum_seq_lens=cum_len, max_prompt_len=longest_prompt_len)
+        elif method == 'naive_cache':
 
-                    warm_up_done = True
-                
-                torch.cuda.synchronize()
+            for _ in range(warmup_steps):
+                generate_greedy(
+                    model=model,
+                    input_ids=prompts,
+                    max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id,
+                    max_seq_len=max_seq_len,
+                    use_cache=True,
+                )
 
+            engine = None
 
-                times = []
-                for _ in range(eval_steps):
-                    start = timeit.default_timer()
-                    if method == "batch":
-                        embeddings = model(prompts)
-                    elif method == "pack":
-                        embeddings = model(prompts, positions, cum_seq_lens=cum_len, max_prompt_len=longest_prompt_len)
-                    elif method == "oneByOne":
-                        break
-                    else:
-                        raise ValueError(f"Unrecognized Method: {method}")
+            profile_stat_lst = []
 
-                    torch.cuda.synchronize()
-                    end = timeit.default_timer()
-                    times.append(end - start)
-
-                prefill_time = sum(times) / eval_steps
-
-                if method != 'oneByOne':
-                    benchmark_stat[method]['prefill'][prompt_id]  = prefill_time
-                    benchmark_stat[method]['throughput'][prompt_id] = num_tokens / prefill_time
+            for _ in range(eval_steps):
+                output, _, profile_stat = generate_greedy(
+                    model=model,
+                    input_ids=prompts,
+                    max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id,
+                    max_seq_len=max_seq_len,
+                    use_cache=True,
+                    profile=True
+                )
+                profile_stat_lst.append(profile_stat)
 
 
-                times = []
-                
-                for _ in range(eval_steps):
-                    start = timeit.default_timer()
-                    if method == "batch":
-                        embeddings = model(prompts)
-                        last_embeddings = torch.gather(embeddings, dim=1, 
-                                                    index=torch.tensor(
-                                                        [[[p - 1] * embeddings.size()[-1]] for p in prompt_len],
-                                                        dtype=torch.long,
-                                                        device=DEVICE
-                                                    ))
-                        last_embeddings = last_embeddings.view(len(prompts), last_embeddings.size()[-1])
+            benchmark_stat_lst.append(aggregate_stats(profile_stat_lst))
 
-                    elif method == "pack":
-                        embeddings = model(prompts, positions, cum_seq_lens=cum_len, max_prompt_len=longest_prompt_len)
-                        last_loc = [l - 1 for l in cum_len[1:]]
-                        last_embeddings = embeddings[last_loc, :]
+        elif method =='pack':
+            for _ in range(warmup_steps):
+                generate_greedy_varlen(
+                    model=model,
+                    prompts=prompts,
+                    max_new_tokens=max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    eos_token_id=tokenizer.eos_token_id
+                )
+            engine = None
 
-                    elif method == 'oneByOne':
-                        last_embeddings = []
-                        for p in prompts:
-                            _, embedding = generation.generate_greedy(
-                                model,
-                                torch.tensor([p], dtype=torch.long, device=DEVICE),
-                                1,
-                                tokenizer.eos_token_id,
-                                max_seq_len=1024,
-                                use_cache=False,
-                                return_embedding=True
-                            )
-                            last_embeddings.append(embedding[0])
+            profile_stat_lst = []
 
-                        last_embeddings = [e.view(1, -1) for e in last_embeddings]
-                        last_embeddings = torch.concat(last_embeddings, dim=0)
-                            
-                    else:
-                        raise ValueError(f"Unrecognized method: {method}")
+            for _ in range(eval_steps):
+                output, profile_stat = generate_greedy_varlen(
+                    model=model,
+                    prompts=prompts,
+                    max_new_tokens=max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    eos_token_id=tokenizer.eos_token_id,
+                    profile=True
+                )
+                profile_stat_lst.append(profile_stat)
 
-                    if last_embedding_cache[method][prompt_id] is None and return_last_embedding:
-                        last_embedding_cache[method][prompt_id] = last_embeddings
+            benchmark_stat_lst.append(aggregate_stats(profile_stat_lst))
 
-                    if method == 'oneByOne':
-                        break
+        elif method == 'engine':
+            batch_size = len(prompts)
+            prefill_tokens = sum([len(p) for p in prompts])
+            max_tokens = prefill_tokens + batch_size * max_new_tokens
+            block_size = 256
+            blocks = max_tokens // batch_size 
+            
+            if blocks * batch_size < max_tokens:
+                blocks += 1
 
-                    logits = model.compute_logits(last_embeddings)
-                    max_arg = torch.argmax(logits, dim=-1)
-                    torch.cuda.synchronize()
-                    end = timeit.default_timer()
-                    times.append(end - start)
+            engine = LLMEngine(
+                model=model,
+                num_blocks=blocks,
+                max_seq_len=max_seq_len,
+                block_size=block_size
+            )
 
-                ttft = sum(times) / eval_steps
-                if method != 'oneByOne':
-                    benchmark_stat[method]['ttft'][prompt_id] = ttft
+            for _ in range(warmup_steps):
+                engine.generate(
+                    prompts, max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id
+                )
 
-    return benchmark_stat, last_embedding_cache
+            profile_stat_lst = []
+
+            for _ in range(eval_steps):
+                output = engine.generate(
+                    prompts, max_new_tokens=max_new_tokens,
+                    eos_token_id=tokenizer.eos_token_id,
+                    profile=True
+                )
+                profile_stat_lst.append(engine.profile_stat)
+
+            del engine
+            benchmark_stat_lst.append(aggregate_stats(profile_stat_lst))
+            
+        else:
+            raise ValueError(f"Unsupported method: {method}")
+
+    return benchmark_stat_lst
+
 
 
 if __name__ == '__main__':
@@ -176,11 +203,30 @@ if __name__ == '__main__':
                         action='append', nargs='+',
                         type=int, 
                         required=True)
+    
+    parser.add_argument("--max_new_tokens",
+                        type=int,
+                        required=True)
+
+    parser.add_argument("--method",
+                        type=str,
+                        required=True)
 
     args = parser.parse_args()
+
+    
     model, tokenizer, test_token_ids = load_test_config(args.path, args.batch_size)
-    test_results, _ = benchmark(model, tokenizer, test_token_ids, method_types=['batch', 'pack'])
-    print(test_results)
+    test_results = benchmark(model, tokenizer, test_token_ids, method=args.method, max_new_tokens=args.max_new_tokens)
+    for idx, r in enumerate(test_results):
+        print('*' * 20,  f'batch idx: {idx}', '*' * 20)
+        for k, v in r.items():
+            print(f'{k}, {v:.3f}')
+
+    # model, tokenizer, test_token_ids = load_test_config('../checkpoints/Qwen3-0.6B', [[16, 32]])
+    # benchmark(model, tokenizer, test_token_ids, max_new_tokens=5, max_seq_len=1024, method='pack', warmup_steps=0, eval_steps=1)
+        
+
+    
 
 
 

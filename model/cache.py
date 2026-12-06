@@ -24,7 +24,7 @@ class KVCache(nn.Module):
             self,
             k: torch.Tensor,
             v: torch.Tensor,
-            length: torch.Tensor | None,
+            length: torch.Tensor | None=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         assert k.size() == v.size(), "k, v tensors should have the same shape"
         

@@ -20,7 +20,7 @@ def test_append_twice():
         [[15.0, 16.0], [17.0, 18.0]],
     ]])
 
-    actual_k, actual_v = cache.append(first_k, first_v)
+    actual_k, actual_v, _ = cache.append(first_k, first_v)
 
     torch.testing.assert_close(actual_k, first_k, rtol=0, atol=0)
     torch.testing.assert_close(actual_v, first_v, rtol=0, atol=0)
@@ -29,7 +29,7 @@ def test_append_twice():
     second_k = torch.tensor([[[[9.0, 10.0], [11.0, 12.0]]]])
     second_v = torch.tensor([[[[19.0, 20.0], [21.0, 22.0]]]])
 
-    actual_k, actual_v = cache.append(second_k, second_v)
+    actual_k, actual_v, _ = cache.append(second_k, second_v)
 
     expected_k = torch.tensor([[
         [[1.0, 2.0], [3.0, 4.0]],

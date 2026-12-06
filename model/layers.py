@@ -1,8 +1,9 @@
 import torch
 from torch import nn
 from torch.distributed import get_rank, get_world_size
-from flash_attn import flash_attn_func, flash_attn_varlen_func 
+from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
 from model.cache import KVCache
+from model.paged_cache import PagedKVCache, AttentionContext
 
 class LinearBase(nn.Module):
   def __init__(
@@ -241,7 +242,7 @@ class Qwen3Attention(nn.Module):
     self.rotary_emb = RotaryEmbedding(head_dim, rope_theta, max_seq_len)
 
 
-  def forward(self, x: torch.Tensor, positions: torch.Tensor | None=None, cache: KVCache | None=None, cum_len: torch.Tensor | None=None, max_seq_len: int | None=None) -> torch.Tensor:
+  def forward(self, x: torch.Tensor, positions: torch.Tensor | None=None, cache: KVCache | PagedKVCache | None=None, cum_len: torch.Tensor | None=None, max_seq_len: int | None=None, attention_context: AttentionContext | None=None) -> torch.Tensor:
     q = self.q_proj(x)
     q = q.view(*q.size()[:-1], self.num_heads, self.head_dim)
     k = self.k_proj(x)
@@ -256,14 +257,37 @@ class Qwen3Attention(nn.Module):
     k = self.rotary_emb(k, positions)
 
     if cache:
-      if cache.length is None:
-        cache.to(k.dtype)
-      k, v, kv_cum_len = cache.append(k, v, cum_len[1:] - cum_len[:-1])
+      if type(cache) == KVCache:
+        if cache.length is None:
+          cache.to(k.dtype)
+        if cum_len is None:
+          k, v, _  = cache.append(k, v)
+        else:
+          k, v, kv_cum_len = cache.append(k, v, cum_len[1:] - cum_len[:-1])
+          
+      
+      else:
+        if attention_context.is_prefill:
+          cache.write(k, v, attention_context.slot_mapping)
+          kv_cum_len = attention_context.cu_seqlens
+          max_seq_len = attention_context.max_seqlen
+          cum_len = attention_context.cu_seqlens
+        else:
+          cache.write(k, v, attention_context.slot_mapping[-k.size()[0]:])
+          max_seq_len = attention_context.max_seqlen
 
-    if not cum_len is None:
+    
+    if cache and type(cache) == PagedKVCache and not attention_context.is_prefill:
+      attn = flash_attn_with_kvcache(
+        q.view(q.size()[0], 1, *q.size()[1:]), cache.k_cache, cache.v_cache,
+        block_table=attention_context.block_tables,
+        cache_seqlens=attention_context.context_lens
+      )
+
+    elif cum_len is not None:
       if not max_seq_len:
         max_seq_len = (cum_len[:,1:] - cum_len[:,:-1]).max().item()
-      
+
       attn = flash_attn_varlen_func(q, k, v, 
                                     cu_seqlens_q=cum_len, cu_seqlens_k=kv_cum_len, 
                                     max_seqlen_q=max_seq_len,
@@ -272,6 +296,7 @@ class Qwen3Attention(nn.Module):
       
     else:
       attn = flash_attn_func(q, k, v, dropout_p=0.0, causal=True)
+
     attn = attn.view(*x.size()[:-1], -1)
 
     return self.o_proj(attn)  
@@ -309,8 +334,8 @@ class Qwen3DecoderLayer(nn.Module):
     self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
 
 
-  def forward(self, x:torch.Tensor, positions: torch.Tensor | None=None, cache: KVCache | None=None, cum_len: torch.Tensor | None=None, max_seq_len: int | None=None) -> torch.Tensor:
-    update = self.self_attn(self.input_layernorm(x), positions, cache=cache, cum_len=cum_len, max_seq_len=max_seq_len)
+  def forward(self, x:torch.Tensor, positions: torch.Tensor | None=None, cache: KVCache | PagedKVCache | None=None, cum_len: torch.Tensor | None=None, max_seq_len: int | None=None, attention_context: AttentionContext | None=None) -> torch.Tensor:
+    update = self.self_attn(self.input_layernorm(x), positions, cache=cache, cum_len=cum_len, max_seq_len=max_seq_len, attention_context=attention_context)
     x_update = x + update
     return x_update + self.mlp(self.post_attention_layernorm(x_update))
 
